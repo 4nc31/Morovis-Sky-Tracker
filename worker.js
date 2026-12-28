@@ -4,7 +4,7 @@ const origin='https://4nc31.github.io';export default {async fetch(request,env,c
  const key=new Request(url.origin+'/api/photo?hex='+hex);
  const cache=caches.default;const hit=await cache.match(key);if(hit)return hit;
  try{
-  const upstream=await fetch('https://api.planespotters.net/pub/photos/hex/'+hex,{signal:AbortSignal.timeout(6500)});
+  const upstream=await fetch('https://api.planespotters.net/pub/photos/hex/'+hex,{headers:{'User-Agent':'MorovisSkyTracker/0.2 (https://4nc31.github.io/Morovis-Sky-Tracker/)'},signal:AbortSignal.timeout(6500)});
   if(!upstream.ok)return reply({error:'Photo provider HTTP '+upstream.status},502);
   const data=await upstream.json();const p=data.photos?.[0];
   const valid=(value,domains)=>{try{const u=new URL(value);return u.protocol==='https:'&&domains.some(d=>u.hostname===d||u.hostname.endsWith('.'+d))}catch{return false}};
