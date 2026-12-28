@@ -53,4 +53,31 @@ $('next-flight').onclick=()=>{const i=aircraft.findIndex(a=>a.hex===selected);if
 $('wake').onclick=async()=>{try{if(wakeLock&&!wakeLock.released){await wakeLock.release();wakeLock=null;$('wake').textContent='Pantalla activa'}else{wakeLock=await navigator.wakeLock.request('screen');$('wake').textContent='Pantalla activa ✓';wakeLock.addEventListener('release',()=>{$('wake').textContent='Pantalla activa'})}}catch{$('status').textContent='Pantalla activa no disponible'}};
 function tick(){const now=new Date();$('clock').textContent=now.toLocaleTimeString('es-PR',{hour:'numeric',minute:'2-digit',hour12:true});$('date').textContent=now.toLocaleDateString('es-PR',{weekday:'long',day:'numeric',month:'long'});$('idle').style.transform='translate('+((now.getMinutes()%5-2)*2)+'px,'+((now.getMinutes()%7-3)*2)+'px)'}
 tick();setInterval(tick,1000);setInterval(()=>{if(demo)poll()},2000);setInterval(()=>{if(!demo)poll()},20000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});window.addEventListener('resize',()=>{if(map&&air){map.invalidateSize();fit()}});poll();
-if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+
+// Check the published HTML without using a cached copy.
+async function checkUpdate(){
+ const button=$('check-update'), state=$('update-status');
+ if(!button||!state)return;
+ button.disabled=true;state.textContent='Buscando actualización…';
+ try{
+  const url=new URL('index.html',location.href);
+  url.searchParams.set('_check',String(Date.now()));
+  const res=await fetch(url.href,{cache:'no-store',signal:timeout(12000)});
+  if(!res.ok)throw Error('HTTP '+res.status);
+  const page=new DOMParser().parseFromString(await res.text(),'text/html');
+  const installed=document.querySelector('meta[name="mst-version"]')?.content;
+  const published=page.querySelector('meta[name="mst-version"]')?.content||page.querySelector('footer')?.textContent.match(/WP4AI\s*·\s*v([\d.]+)/)?.[1];
+  if(!installed||!published||!/^\d+\.\d+\.\d+$/.test(published))throw Error('Versión no disponible');
+  if(published===installed){state.textContent='Ya tienes la versión '+installed;return}
+  state.textContent='Nueva versión '+published+' · actualizando…';
+  if('serviceWorker'in navigator){
+   try{const reg=await navigator.serviceWorker.getRegistration();if(reg)await Promise.race([reg.update(),new Promise(resolve=>setTimeout(resolve,4000))])}catch{}
+  }
+  const fresh=new URL('./',location.href);
+  fresh.searchParams.set('v',published);fresh.searchParams.set('_update',String(Date.now()));
+  location.replace(fresh.href);
+ }catch{state.textContent='No se pudo buscar. Comprueba la conexión e intenta de nuevo.'}
+ finally{button.disabled=false}
+}
+if($('check-update'))$('check-update').onclick=checkUpdate;
+if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(()=>{});
