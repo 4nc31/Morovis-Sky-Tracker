@@ -41,8 +41,70 @@ async function routeLookup(url,headers,ctx){
  const res=ttlResponse({routes:[],unavailable:errors>0,confirmed:false},headers,errors?300:1800);cachedPut(ctx,cache,key,res);return res;
 }
 
-async function backupPR(lat,lon,radius,url,headers,ctx){if(Math.abs(lat-PR.lat)>1||Math.abs(lon-PR.lon)>1)return null;const cache=caches.default,key=new Request(url.origin+'/__cache/backup-pr-v1');let hit=await cache.match(key);if(hit){const d=await hit.json();if(d.unavailable)return null;return d}
-try{const r=await fetch('https://api.adsb.lol/v2/point/'+PR.lat+'/'+PR.lon+'/120',{signal:AbortSignal.timeout(5000)});if(!r.ok){const retry=Number(r.headers.get('Retry-After'));const hold=r.status===429?Math.max(300,Number.isFinite(retry)&&retry>0?retry:3600):300;const fail=ttlResponse({unavailable:true},headers,Math.min(86400,hold));cachedPut(ctx,cache,key,fail);return null}const d=await r.json();if(!Array.isArray(d.ac))throw Error('Invalid backup');const now=Date.now(),reported=Number(d.now),sampled=Number.isFinite(reported)&&reported>1e12&&reported<=now+60000?Math.min(reported,now):now;const snapshot={ac:d.ac,source:'adsb.lol',sampled_at:sampled,backup:true};cachedPut(ctx,cache,key,ttlResponse(snapshot,headers,300));return snapshot}catch{cachedPut(ctx,cache,key,ttlResponse({unavailable:true},headers,300));return null}}
+// Shared regional requests limit traffic to each free provider. Cache times are
+// deliberately independent: adsb.lol's anonymous quota is 500/day/IP.
+const SECONDARY=[
+ {name:'adsb.fi',url:'https://opendata.adsb.fi/api/v3/lat/'+PR.lat+'/lon/'+PR.lon+'/dist/120',ttl:40,errorTTL:120},
+ {name:'adsb.lol',url:'https://api.adsb.lol/v2/point/'+PR.lat+'/'+PR.lon+'/120',ttl:300,errorTTL:300}
+];
+const pendingSecondary=new Map();
+function sourceSample(data,name,now=Date.now()){
+ const rows=Array.isArray(data?.ac)?data.ac:Array.isArray(data?.aircraft)?data.aircraft:data?.count===0?[]:null;
+ if(!rows)throw Error('Invalid '+name+' aircraft payload');
+ const stamp=data.now===null||data.now===undefined?NaN:Number(data.now);
+ const ms=Number.isFinite(stamp)?stamp<1e12?stamp*1000:stamp:now;
+ if(!Number.isFinite(ms)||ms<now-360000||ms>now+60000)throw Error('Stale or invalid '+name+' timestamp');
+ return {source:name,sampled_at:Math.min(ms,now),ac:rows};
+}
+function nmdist(lat,lon,p){const rad=x=>x*Math.PI/180;return 6880*Math.asin(Math.sqrt(Math.min(1,Math.sin(rad(p.lat-lat)/2)**2+Math.cos(rad(lat))*Math.cos(rad(p.lat))*Math.sin(rad(p.lon-lon)/2)**2)))}
+function cooldownSeconds(r,otherwise){const v=r.headers.get('Retry-After');const seconds=v&&Number.isFinite(Number(v))?Number(v):v?Math.ceil((Date.parse(v)-Date.now())/1000):0;return Math.min(86400,Math.max(otherwise,Number.isFinite(seconds)?seconds:0))}
+async function secondaryPR(p,lat,lon,radius,url,headers,ctx){
+ // The secondary request covers the same fixed regional snapshot for all users.
+ if(nmdist(lat,lon,PR)+radius>120)return null;
+ const cache=caches.default,key=new Request(url.origin+'/__cache/merged-pr-v1/'+p.name),hit=await cache.match(key);
+ if(hit){const d=await hit.json();return d.unavailable?null:d}
+ if(pendingSecondary.has(p.name))return pendingSecondary.get(p.name);
+ const task=(async()=>{try{
+  const r=await fetch(p.url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(5000)});
+  if(!r.ok){const hold=r.status===429?cooldownSeconds(r,Math.max(p.errorTTL,600)):p.errorTTL;await cache.put(key,ttlResponse({unavailable:true},headers,hold)).catch(()=>{});return null}
+  const d=sourceSample(await r.json(),p.name);
+  await cache.put(key,ttlResponse(d,headers,p.ttl)).catch(()=>{});return d
+ }catch{await cache.put(key,ttlResponse({unavailable:true},headers,p.errorTTL)).catch(()=>{});return null}})();
+ pendingSecondary.set(p.name,task);try{return await task}finally{pendingSecondary.delete(p.name)}
+}
+function mergeAircraft(samples,lat,lon,radius,now=Date.now()){
+ const valid=samples.filter(s=>s&&Array.isArray(s.ac)&&Number.isFinite(s.sampled_at)&&s.sampled_at<=now&&now-s.sampled_at<=330000);
+ const primary=valid.some(s=>s.source==='FlyItalyADSB'),freshFeed=valid.some(s=>now-s.sampled_at<=65000);
+ const maxAge=freshFeed?120000:300000,byHex=new Map(),ranks={'FlyItalyADSB':3,'adsb.fi':2,'adsb.lol':1};
+ const useful=v=>v!==null&&v!==undefined&&v!=='';
+ const hasRoute=r=>r&&['from','from_iata','to','to_iata'].some(k=>typeof r[k]==='string'&&/^[A-Z0-9]{3,4}$/.test(r[k]));
+ for(const s of valid)for(const a of s.ac){
+  const hex=String(a?.hex||'').toLowerCase();
+  // Non-ICAO addresses use a ~ prefix in readsb; they can also be legitimate
+  // tracked targets. Keep their separate identity rather than stripping it.
+  if(!/^~?[0-9a-f]{6}$/.test(hex)||!Number.isFinite(a.lat)||!Number.isFinite(a.lon)||Math.abs(a.lat)>90||Math.abs(a.lon)>180)continue;
+  const seen=a.seen_pos===null||a.seen_pos===undefined?null:Number(a.seen_pos);
+  if(seen!==null&&(!Number.isFinite(seen)||seen<0||seen>=60))continue;
+  const ts=s.sampled_at-(seen??0)*1000;if(now-ts>maxAge||ts>now)continue;
+  const item={...a,hex,position_source:s.source,position_time:ts,position_age_known:seen!==null,position_sources:[s.source]};
+  const old=byHex.get(hex);if(!old){byHex.set(hex,item);continue}
+  const newer=item.position_time>old.position_time||item.position_time===old.position_time&&ranks[item.position_source]>ranks[old.position_source];
+  const winner={...(newer?item:old)},other=newer?old:item;
+  winner.position_sources=[...new Set([...winner.position_sources,...other.position_sources])];
+  // Position, altitude, heading and speed stay from the same observation.
+  // Only non-kinematic metadata is borrowed, never stitch different callsigns.
+  for(const k of ['r','t','desc','ownOp','year','dbFlags'])if(!useful(winner[k])&&useful(other[k]))winner[k]=other[k];
+  const sameFlight=String(winner.flight||'').trim().toUpperCase()&&String(winner.flight||'').trim().toUpperCase()===String(other.flight||'').trim().toUpperCase();
+  if(sameFlight&&!hasRoute(winner.route)&&hasRoute(other.route))winner.route=other.route;
+  if(!String(winner.flight||'').trim()&&Math.abs(winner.position_time-other.position_time)<=30000&&String(other.flight||'').trim()){winner.flight=other.flight;if(!hasRoute(winner.route)&&hasRoute(other.route))winner.route=other.route}
+  byHex.set(hex,winner)
+ }
+ // Filter *after* deduplication so an older position inside the radius cannot
+ // keep an aircraft visible after a newer observation places it outside.
+ const ac=[...byHex.values()].filter(p=>nmdist(lat,lon,p)<=radius+2);
+ const sources=valid.map(s=>({name:s.source,sampled_at:s.sampled_at,count:s.ac.length,contributing:ac.filter(a=>a.position_sources.includes(s.source)).length}));
+ return {ac,count:ac.length,total:ac.length,now:now/1000,source:sources.map(s=>s.name).join(' + '),sources,sampled_at:valid.length?Math.max(...valid.map(s=>s.sampled_at)):now,backup:!primary,stale:!freshFeed};
+}
 
 const SWPC='https://services.swpc.noaa.gov';
 async function readUpstream(url,asText=false){const res=await fetch(url,{signal:AbortSignal.timeout(9000)});if(!res.ok)throw Error('Upstream '+res.status);return asText?res.text():res.json()}
@@ -79,7 +141,7 @@ async function getSpace(){const jobs=await Promise.allSettled([readUpstream(SWPC
 async function radarData(){const d=await readUpstream('https://mapservices.weather.noaa.gov/eventdriven/rest/services/radar/radar_base_reflectivity_time/ImageServer?f=json');const e=d?.timeInfo?.timeExtent;if(!Array.isArray(e)||!Number.isFinite(e[1]))throw Error('No radar timestamp');return {latest:e[1],earliest:e[0],sampled_at:Date.now()}}
 async function environmental(path,url,headers,ctx){const cache=caches.default,key=new Request(url.origin+'/__cache/env-v2'+path);const hit=await cache.match(key);if(hit)return hit;try{const d=await (path==='/api/weather'?weatherData():path==='/api/nws'?nwsData(url,headers,ctx):path==='/api/alerts'?nwsAlerts():path==='/api/space'?getSpace():path==='/api/hf'?wsprData():path==='/api/hf-model'?hamModel():radarData());const ttl=path==='/api/hf-model'?3600:path==='/api/hf'?600:path==='/api/space'?300:path==='/api/weather'||path==='/api/nws'?600:path==='/api/alerts'?60:300;const res=ttlResponse(d,headers,ttl);cachedPut(ctx,cache,key,res);return res}catch(err){const res=ttlResponse({unavailable:true},headers,path==='/api/hf-model'?3600:path==='/api/hf'?(err.status===429?3600:600):path==='/api/alerts'?60:120);cachedPut(ctx,cache,key,res);return res}}
 
-const origin='https://4nc31.github.io';export default {async fetch(request,env,ctx){const url=new URL(request.url);const headers={'Access-Control-Allow-Origin':origin,'Access-Control-Allow-Methods':'GET, OPTIONS','Content-Type':'application/json','Vary':'Origin'};const reply=(data,status=200)=>new Response(JSON.stringify(data),{status,headers});if(request.method==='OPTIONS')return new Response(null,{status:204,headers});if(request.method!=='GET')return reply({error:'Method not allowed'},405);if(url.pathname==='/')return reply({service:'Morovis Sky Tracker',status:'ready',provider:'FlyItalyADSB',version:'0.8.1',weather:true,weatherSources:['NWS San Juan','Open-Meteo'],alerts:'NWS point',space:true,hf:['WSPR.live','HamQSL','NOAA SWPC'],routes:'observed + standing (ADSB.lol / VRS)',history:true,backup:'adsb.lol',photos:true,configured:!!env.FLYITALY_API_KEY});if(['/api/weather','/api/nws','/api/alerts','/api/space','/api/radar','/api/hf','/api/hf-model'].includes(url.pathname))return environmental(url.pathname,url,headers,ctx);if(url.pathname==='/api/route-lookup')return routeLookup(url,headers,ctx);if(url.pathname==='/api/track'||url.pathname==='/api/route-history'){
+const origin='https://4nc31.github.io';export default {async fetch(request,env,ctx){const url=new URL(request.url);const headers={'Access-Control-Allow-Origin':origin,'Access-Control-Allow-Methods':'GET, OPTIONS','Content-Type':'application/json','Vary':'Origin'};const reply=(data,status=200)=>new Response(JSON.stringify(data),{status,headers});if(request.method==='OPTIONS')return new Response(null,{status:204,headers});if(request.method!=='GET')return reply({error:'Method not allowed'},405);if(url.pathname==='/')return reply({service:'Morovis Sky Tracker',status:'ready',provider:'FlyItalyADSB',version:'0.9.0',weather:true,weatherSources:['NWS San Juan','Open-Meteo'],alerts:'NWS point',space:true,hf:['WSPR.live','HamQSL','NOAA SWPC'],routes:'observed + standing (ADSB.lol / VRS)',history:true,backup:'adsb.fi + adsb.lol',trafficSources:['FlyItalyADSB','adsb.fi','adsb.lol'],photos:true,configured:!!env.FLYITALY_API_KEY});if(['/api/weather','/api/nws','/api/alerts','/api/space','/api/radar','/api/hf','/api/hf-model'].includes(url.pathname))return environmental(url.pathname,url,headers,ctx);if(url.pathname==='/api/route-lookup')return routeLookup(url,headers,ctx);if(url.pathname==='/api/track'||url.pathname==='/api/route-history'){
  const isTrack=url.pathname==='/api/track',id=(url.searchParams.get(isTrack?'hex':'call')||'').trim(),value=isTrack?id.toLowerCase():id.toUpperCase();
  if(!(isTrack?safeHex(value):safeCall(value)))return reply({error:'Invalid aircraft or callsign'},400);
  const cache=caches.default,key=new Request(url.origin+'/__cache/'+(isTrack?'track-v1/':'route-v1/')+value),hit=await cache.match(key);if(hit)return hit;
@@ -98,6 +160,14 @@ const origin='https://4nc31.github.io';export default {async fetch(request,env,c
   const photo=valid(src,['planespotters.net','plnspttrs.net'])&&valid(p?.link,['planespotters.net'])&&typeof p?.photographer==='string'&&p.photographer.trim()?{src,link:p.link,photographer:p.photographer}:{};
   const response=new Response(JSON.stringify(photo),{headers:{...headers,'Cache-Control':'public, max-age=3600'}});ctx.waitUntil(cache.put(key,response.clone()));return response;
  }catch{return reply({error:'Photo unavailable'},502)}
-}if(url.pathname!=='/api/aircraft')return reply({error:'Not found'},404);const lat=Number(url.searchParams.get('lat')),lon=Number(url.searchParams.get('lon')),radius=Number(url.searchParams.get('radius'));if(!url.searchParams.has('lat')||!url.searchParams.has('lon')||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180||![5,15,25,50].includes(radius))return reply({error:'Invalid coordinates or radius'},400);const a=lat.toFixed(2),b=lon.toFixed(2);const key=new Request(url.origin+'/api/aircraft?lat='+a+'&lon='+b+'&radius='+radius+'&schema=route3');const cache=caches.default;const cached=await cache.match(key);if(cached)return cached;
-try{const data=await fia('/lat/'+a+'/lon/'+b+'/dist/'+Math.ceil(radius*1.852+2)+'?with=route',env,6500);if(!Array.isArray(data.ac)&&data.count!==0)throw Error('Unexpected ADS-B response');const res=ttlResponse({...data,ac:data.ac??[],source:'FlyItalyADSB',sampled_at:Date.now()},headers,20);cachedPut(ctx,cache,key,res);return res}catch(err){const backup=await backupPR(lat,lon,radius,url,headers,ctx);if(backup){const r=radius+2,rad=x=>x*Math.PI/180;const ac=backup.ac.filter(p=>Number.isFinite(p.lat)&&Number.isFinite(p.lon)&&6880*Math.asin(Math.sqrt(Math.min(1,Math.sin(rad(p.lat-lat)/2)**2+Math.cos(rad(lat))*Math.cos(rad(p.lat))*Math.sin(rad(p.lon-lon)/2)**2)))<=r);return reply({...backup,ac,count:ac.length,total:ac.length})}return reply({error:err.message||'ADS-B upstream unavailable'},502)}
+}if(url.pathname!=='/api/aircraft')return reply({error:'Not found'},404);const lat=Number(url.searchParams.get('lat')),lon=Number(url.searchParams.get('lon')),radius=Number(url.searchParams.get('radius'));if(!url.searchParams.has('lat')||!url.searchParams.has('lon')||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180||![5,15,25,50].includes(radius))return reply({error:'Invalid coordinates or radius'},400);const a=lat.toFixed(2),b=lon.toFixed(2);const key=new Request(url.origin+'/api/aircraft?lat='+a+'&lon='+b+'&radius='+radius+'&schema=merged1');const cache=caches.default;const cached=await cache.match(key);if(cached)return cached;
+const jobs=await Promise.allSettled([
+ fia('/lat/'+a+'/lon/'+b+'/dist/'+Math.ceil(radius*1.852+2)+'?with=route',env,6500).then(d=>sourceSample(d,'FlyItalyADSB')),
+ ...SECONDARY.map(p=>secondaryPR(p,lat,lon,radius,url,headers,ctx))
+]);
+const samples=jobs.filter(j=>j.status==='fulfilled'&&j.value).map(j=>j.value);
+if(!samples.length)return reply({error:'ADS-B networks unavailable'},502);
+const merged=mergeAircraft(samples,lat,lon,radius);
+if(!merged.sources.length)return reply({error:'ADS-B snapshots expired'},502);
+const res=ttlResponse(merged,headers,merged.stale?10:20);cachedPut(ctx,cache,key,res);return res
 }};
