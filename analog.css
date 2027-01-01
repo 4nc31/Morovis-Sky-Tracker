@@ -83,3 +83,13 @@ html,body{height:100%;overflow:hidden}header{margin:0 10px;padding:5px 0;min-hei
 .identity h1{font-size:clamp(34px,10vh,89px)}.route{align-content:center}.airport strong{font-size:clamp(30px,7.5vh,67px)}.flight-content .stats{padding:10px 0}.flight-content .stats .metric b{font-size:clamp(20px,5vh,43px)}
 .gauge-face{max-height:115px;min-height:25px}
 }
+
+/* Official NWS source labels and compact alert ribbon, without changing the three themes. */
+.env-panel h2{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+.forecast-source{font:700 10px/1.1 var(--condensed);color:var(--dim);white-space:nowrap}
+.nws-sources{display:flex;flex-wrap:wrap;gap:2px 4px;align-items:center}
+#nws-alert-banner{margin:3px 10px 0;padding:4px 8px;background:#432b13;color:#fff1d1;border:1px solid #d2a64d;display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none;font:12px/1.15 var(--condensed)}
+#nws-alert-banner[data-severity=high]{background:#963e2d;border-color:#efad8e}
+#nws-alert-title{font-weight:bold;flex:1;min-width:0;overflow-wrap:anywhere}
+#nws-alert-time,#nws-alert-banner a{font-size:11px;color:#fff1d1;white-space:nowrap}
+@media(orientation:landscape) and (max-height:500px){#nws-alert-banner{padding:2px 5px;font-size:10px;margin-top:1px;gap:4px}#nws-alert-time,#nws-alert-banner a,.forecast-source{font-size:8px}}
