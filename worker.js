@@ -44,8 +44,8 @@ async function routeLookup(url,headers,ctx){
 // Shared regional requests limit traffic to each free provider. Cache times are
 // deliberately independent: adsb.lol's anonymous quota is 500/day/IP.
 const SECONDARY=[
- {name:'adsb.fi',url:'https://opendata.adsb.fi/api/v3/lat/'+PR.lat+'/lon/'+PR.lon+'/dist/120',ttl:40,errorTTL:120},
- {name:'adsb.lol',url:'https://api.adsb.lol/v2/point/'+PR.lat+'/'+PR.lon+'/120',ttl:300,errorTTL:300}
+ {name:'adsb.fi',url:'https://opendata.adsb.fi/api/v3/lat/'+PR.lat+'/lon/'+PR.lon+'/dist/120',ttl:40,errorTTL:120,timeout:9000,cacheSuffix:'-v2'},
+ {name:'adsb.lol',url:'https://api.adsb.lol/v2/point/'+PR.lat+'/'+PR.lon+'/120',ttl:300,errorTTL:300,timeout:5000}
 ];
 const pendingSecondary=new Map();
 function sourceSample(data,name,now=Date.now()){
@@ -60,16 +60,16 @@ function nmdist(lat,lon,p){const rad=x=>x*Math.PI/180;return 6880*Math.asin(Math
 function cooldownSeconds(r,otherwise){const v=r.headers.get('Retry-After');const seconds=v&&Number.isFinite(Number(v))?Number(v):v?Math.ceil((Date.parse(v)-Date.now())/1000):0;return Math.min(86400,Math.max(otherwise,Number.isFinite(seconds)?seconds:0))}
 async function secondaryPR(p,lat,lon,radius,url,headers,ctx){
  // The secondary request covers the same fixed regional snapshot for all users.
- if(nmdist(lat,lon,PR)+radius>120)return null;
- const cache=caches.default,key=new Request(url.origin+'/__cache/merged-pr-v1/'+p.name),hit=await cache.match(key);
- if(hit){const d=await hit.json();return d.unavailable?null:d}
+ if(nmdist(lat,lon,PR)+radius>120)return {source:p.name,unavailable:true,reason:'outside region'};
+ const cache=caches.default,key=new Request(url.origin+'/__cache/merged-pr-v1/'+p.name+(p.cacheSuffix||'')),hit=await cache.match(key);
+ if(hit)return hit.json();
  if(pendingSecondary.has(p.name))return pendingSecondary.get(p.name);
  const task=(async()=>{try{
-  const r=await fetch(p.url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(5000)});
-  if(!r.ok){const hold=r.status===429?cooldownSeconds(r,Math.max(p.errorTTL,600)):p.errorTTL;await cache.put(key,ttlResponse({unavailable:true},headers,hold)).catch(()=>{});return null}
+  const r=await fetch(p.url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(p.timeout)});
+  if(!r.ok){const hold=r.status===429?cooldownSeconds(r,Math.max(p.errorTTL,600)):p.errorTTL;const fail={source:p.name,unavailable:true,reason:'HTTP '+r.status};await cache.put(key,ttlResponse(fail,headers,hold)).catch(()=>{});return fail}
   const d=sourceSample(await r.json(),p.name);
   await cache.put(key,ttlResponse(d,headers,p.ttl)).catch(()=>{});return d
- }catch{await cache.put(key,ttlResponse({unavailable:true},headers,p.errorTTL)).catch(()=>{});return null}})();
+ }catch(e){const fail={source:p.name,unavailable:true,reason:e?.name==='TimeoutError'||e?.name==='AbortError'?'timeout':String(e?.message||'').startsWith('Invalid ')||String(e?.message||'').startsWith('Stale ')?'invalid snapshot':'connection or response error'};await cache.put(key,ttlResponse(fail,headers,p.errorTTL)).catch(()=>{});return fail}})();
  pendingSecondary.set(p.name,task);try{return await task}finally{pendingSecondary.delete(p.name)}
 }
 function mergeAircraft(samples,lat,lon,radius,now=Date.now()){
@@ -165,9 +165,10 @@ const jobs=await Promise.allSettled([
  fia('/lat/'+a+'/lon/'+b+'/dist/'+Math.ceil(radius*1.852+2)+'?with=route',env,6500).then(d=>sourceSample(d,'FlyItalyADSB')),
  ...SECONDARY.map(p=>secondaryPR(p,lat,lon,radius,url,headers,ctx))
 ]);
-const samples=jobs.filter(j=>j.status==='fulfilled'&&j.value).map(j=>j.value);
+const samples=jobs.filter(j=>j.status==='fulfilled'&&j.value&&!j.value.unavailable).map(j=>j.value);
+const networkStatus=['FlyItalyADSB',...SECONDARY.map(p=>p.name)].map((name,i)=>{const j=jobs[i];return {name,available:j.status==='fulfilled'&&!!j.value&&!j.value.unavailable,reason:j.status==='fulfilled'?j.value?.reason||null:'connection or response error'}});
 if(!samples.length)return reply({error:'ADS-B networks unavailable'},502);
-const merged=mergeAircraft(samples,lat,lon,radius);
+const merged={...mergeAircraft(samples,lat,lon,radius),network_status:networkStatus};
 if(!merged.sources.length)return reply({error:'ADS-B snapshots expired'},502);
 const res=ttlResponse(merged,headers,merged.stale?10:20);cachedPut(ctx,cache,key,res);return res
 }};
